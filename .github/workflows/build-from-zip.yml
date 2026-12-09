@@ -1,0 +1,156 @@
+name: Build from ZIP
+
+# Upload OfflineTranslator.zip (unchanged) to the repository root.
+# This workflow extracts it on the runner and builds the APK, so you never have to
+# unzip anything by hand. It only needs THIS one file in .github/workflows/.
+#
+# Triggers:
+#   - automatically whenever OfflineTranslator.zip is pushed
+#   - manually: Actions -> Build from ZIP -> Run workflow (APK, dictionary, or both)
+on:
+  push:
+    paths:
+      - "OfflineTranslator.zip"
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "What to build"
+        type: choice
+        options:
+          - apk
+          - dictionary
+          - both
+        default: apk
+      variant:
+        description: "APK variant"
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      run_tests:
+        description: "Run unit tests before building the APK"
+        type: boolean
+        default: true
+      skip_inflections:
+        description: "Dictionary: skip 'plural of X' style entries (smaller file)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-from-zip-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ZIP_FILE: OfflineTranslator.zip
+
+jobs:
+  apk:
+    name: Extract, test and build APK
+    if: github.event_name == 'push' || inputs.build != 'dictionary'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VARIANT: ${{ github.event.inputs.variant || 'release' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract ZIP
+        run: |
+          test -f "$ZIP_FILE" || { echo "::error::$ZIP_FILE not found in the repository root"; exit 1; }
+          rm -rf extracted && mkdir extracted
+          unzip -q "$ZIP_FILE" -d extracted
+          # Tolerate a ZIP that has one wrapper folder around the project.
+          if [ ! -f extracted/gradlew ]; then
+            inner="$(find extracted -mindepth 2 -maxdepth 2 -name gradlew -printf '%h\n' | head -1)"
+            [ -n "$inner" ] || { echo "::error::No gradlew found in $ZIP_FILE"; exit 1; }
+            mv "$inner" extracted_inner && rm -rf extracted && mv extracted_inner extracted
+          fi
+          chmod +x extracted/gradlew
+          ls extracted
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: extracted
+
+      - name: Unit tests
+        if: github.event_name != 'workflow_dispatch' || inputs.run_tests
+        working-directory: extracted
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Build APK
+        working-directory: extracted
+        run: |
+          Variant="$(tr '[:lower:]' '[:upper:]' <<< "${VARIANT:0:1}")${VARIANT:1}"
+          ./gradlew --no-daemon "assemble${Variant}"
+          mkdir -p ../dist
+          cp "app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk" "../dist/OfflineTranslator-${VARIANT}.apk"
+          ls -l ../dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OfflineTranslator-apk
+          path: dist/OfflineTranslator-*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test reports (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: extracted/app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  dictionary:
+    name: Extract and build dictionary.db
+    if: github.event_name == 'workflow_dispatch' && inputs.build != 'apk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract ZIP
+        run: |
+          test -f "$ZIP_FILE" || { echo "::error::$ZIP_FILE not found in the repository root"; exit 1; }
+          rm -rf extracted && mkdir extracted
+          unzip -q "$ZIP_FILE" -d extracted
+          if [ ! -f extracted/tools/build_dictionary.py ]; then
+            inner="$(find extracted -mindepth 2 -maxdepth 2 -name tools -printf '%h\n' | head -1)"
+            [ -n "$inner" ] || { echo "::error::tools/build_dictionary.py not found in $ZIP_FILE"; exit 1; }
+            mv "$inner" extracted_inner && rm -rf extracted && mv extracted_inner extracted
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test builder
+        working-directory: extracted
+        run: python -m unittest discover -s tools -p "test_*.py"
+
+      - name: Build dictionary
+        working-directory: extracted
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.skip_inflections }}" = "true" ]; then EXTRA="--skip-inflections"; fi
+          python tools/build_dictionary.py --out ../dictionary.db --work data $EXTRA
+          ls -l ../dictionary.db
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dictionary-db
+          path: dictionary.db
+          if-no-files-found: error
+          retention-days: 30
