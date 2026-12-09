@@ -77,7 +77,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licences
+        run: |
+          # The runner image already ships the Android SDK; only licences are needed
+          # so Gradle can fetch any missing platform. Never fail the build here.
+          SDKM="$(command -v sdkmanager || ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+          if [ -n "$SDKM" ]; then yes | "$SDKM" --licenses > /dev/null 2>&1 || true; fi
 
       - uses: gradle/actions/setup-gradle@v4
         with:
