@@ -102,6 +102,21 @@ jobs:
           cp "app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk" "../dist/OfflineTranslator-${VARIANT}.apk"
           ls -l ../dist
 
+      - name: Check the APK requests no network permission
+        run: |
+          AAPT2="$( (find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt2 -type f 2>/dev/null || true) | sort -V | tail -n 1)"
+          APK="$(ls dist/OfflineTranslator-*.apk | head -n 1)"
+          if [ -z "$AAPT2" ]; then
+            echo "::warning::aapt2 not found, so the permission check was skipped"
+            exit 0
+          fi
+          echo "Permissions requested by $APK:"
+          "$AAPT2" dump permissions "$APK"
+          if "$AAPT2" dump permissions "$APK" | grep -q "android.permission.INTERNET"; then
+            echo "::error::The APK requests the INTERNET permission. This app must stay offline; check the merged manifest."
+            exit 1
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: OfflineTranslator-apk
